@@ -1,0 +1,12 @@
+customtkinter
+SQLAlchemy
+psycopg2-binary          
+pymysql            
+mysqlclient            
+asyncpg                 
+aiosqlite             
+pyodbc            
+oracledb
+langchain
+langgraph
+langchain_google_genai
