@@ -276,7 +276,7 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
         send_btn.configure(state="disabled")
 
         # The agent call blocks, so it runs in a background thread
-         def work():
+        def work():
             replies = []
             try:
                 before = len(_thread_messages())
