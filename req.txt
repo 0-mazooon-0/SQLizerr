@@ -1,0 +1,8 @@
+SQLAlchemy
+psycopg2-binary          
+pymysql            
+mysqlclient            
+asyncpg                 
+aiosqlite             
+pyodbc            
+oracledb             
