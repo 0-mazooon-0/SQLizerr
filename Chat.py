@@ -37,62 +37,68 @@ INSPECTOR = None
 METADATA_SCHEMA = None
 
 
+def _clean_inline_markdown(text_val: str) -> str:
+    if not text_val:
+        return ""
+    cleaned = re.sub(r"<br\s*/?>", "\n", text_val, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\*\*(.*?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\*(.*?)\*", r"\1", cleaned)
+    cleaned = re.sub(r"__(.*?)__", r"\1", cleaned)
+    cleaned = re.sub(r"_(.*?)_", r"\1", cleaned)
+    return cleaned.strip()
+
+
 def _extract_text(content) -> str:
     if isinstance(content, str):
-        text_val = content
-    elif isinstance(content, list):
+        return content
+    if isinstance(content, list):
         parts = []
         for block in content:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, dict) and block.get("type") == "text":
                 parts.append(block.get("text", ""))
-        text_val = "".join(parts)
-    else:
-        text_val = str(content)
-    return _format_markdown_content(text_val)
+        return "".join(parts)
+    return str(content)
 
 
-def _format_markdown_content(raw: str) -> str:
+def _parse_content_blocks(raw: str) -> list[tuple[str, object]]:
+    """Split text into ('text', str) and ('table', list[list[str]]) blocks."""
     if not raw:
-        return ""
+        return []
 
-    # 1. Replace HTML <br> tags with newlines
-    cleaned = re.sub(r"<br\s*/?>", "\n", raw, flags=re.IGNORECASE)
+    blocks: list[tuple[str, object]] = []
+    text_buf: list[str] = []
+    table_rows: list[list[str]] = []
 
-    # 2. Format markdown tables into clean rows
-    lines = cleaned.split("\n")
-    formatted_lines = []
-    in_table = False
+    def _flush_text():
+        if text_buf:
+            cleaned = _clean_inline_markdown("\n".join(text_buf))
+            if cleaned:
+                blocks.append(("text", cleaned))
+            text_buf.clear()
 
-    for line in lines:
+    def _flush_table():
+        if table_rows:
+            blocks.append(("table", list(table_rows)))
+            table_rows.clear()
+
+    for line in raw.split("\n"):
         stripped = line.strip()
-        if stripped.startswith("|") and stripped.endswith("|"):
-            parts = [p.strip() for p in stripped.split("|")[1:-1]]
-            if all(re.match(r"^:?-+:?$", p) for p in parts if p):
+        if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 2:
+            cells = [_clean_inline_markdown(c) for c in stripped.split("|")[1:-1]]
+            # Skip Markdown separator rows like |---|---|
+            if all(re.match(r"^:?-+:?$", c) for c in cells if c):
                 continue
-            if not in_table:
-                in_table = True
-                formatted_lines.append("  • " + " | ".join(parts))
-                formatted_lines.append("-" * 40)
-            else:
-                formatted_lines.append("  • " + " | ".join(parts))
+            _flush_text()
+            table_rows.append(cells)
         else:
-            if in_table:
-                in_table = False
-                formatted_lines.append("")
-            formatted_lines.append(line)
+            _flush_table()
+            text_buf.append(line)
 
-    text_body = "\n".join(formatted_lines)
-
-    # 3. Clean up bold and italic markdown markers for plain text display
-    text_body = re.sub(r"\*\*(.*?)\*\*", r"\1", text_body)
-    text_body = re.sub(r"\*(.*?)\*", r"\1", text_body)
-    text_body = re.sub(r"__(.*?)__", r"\1", text_body)
-    text_body = re.sub(r"_(.*?)_", r"\1", text_body)
-
-    return text_body.strip()
-
+    _flush_table()
+    _flush_text()
+    return blocks
 
 def open_chat_window(parent, host_type, db_name=None, on_back=None):
     display_db = db_name or "Database"
@@ -194,10 +200,77 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
         except Exception:
             pass
 
+    def _render_bubble_body(bubble, raw_text: str, is_user: bool):
+            for child in bubble.winfo_children():
+                child.destroy()
+
+            if is_user:
+                lbl = ctk.CTkLabel(
+                    bubble, text=raw_text, wraplength=_current_wraplength(),
+                    justify="left", anchor="w", text_color="#ffffff",
+                    font=ctk.CTkFont(size=14),
+                )
+                lbl.pack(padx=16, pady=12)
+                bubble_labels.append(lbl)
+                return
+
+            blocks = _parse_content_blocks(raw_text)
+            if not blocks:
+                blocks = [("text", "(no reply)")]
+
+            for idx, (kind, payload) in enumerate(blocks):
+                top_pad = 12 if idx == 0 else 6
+                bot_pad = 12 if idx == len(blocks) - 1 else 6
+
+                if kind == "text":
+                    lbl = ctk.CTkLabel(
+                        bubble, text=payload, wraplength=_current_wraplength(),
+                        justify="left", anchor="w", text_color=TEXT,
+                        font=ctk.CTkFont(size=14),
+                    )
+                    lbl.pack(fill="x", padx=16, pady=(top_pad, bot_pad))
+                    bubble_labels.append(lbl)
+
+                elif kind == "table":
+                    rows: list[list[str]] = payload
+                    col_count = max(len(r) for r in rows)
+                    col_wrap = max(120, (_current_wraplength() - 32) // max(col_count, 1))
+
+                    table_frame = ctk.CTkFrame(
+                        bubble, fg_color=BG, corner_radius=8,
+                        border_width=1, border_color=BORDER,
+                    )
+                    table_frame.pack(fill="x", padx=16, pady=(top_pad, bot_pad))
+
+                    for r_idx, row in enumerate(rows):
+                        is_header = (r_idx == 0)
+                        for c_idx in range(col_count):
+                            table_frame.grid_columnconfigure(c_idx, weight=1)
+                            cell_val = row[c_idx] if c_idx < len(row) else ""
+
+                            cell = ctk.CTkFrame(
+                                table_frame,
+                                fg_color=ICON_BG if is_header else SURFACE,
+                                corner_radius=0,
+                                border_width=1,
+                                border_color=BORDER,
+                            )
+                            cell.grid(row=r_idx, column=c_idx, sticky="nsew")
+
+                            cell_lbl = ctk.CTkLabel(
+                                cell,
+                                text=cell_val,
+                                wraplength=col_wrap,
+                                justify="left",
+                                anchor="w",
+                                text_color=ICON_FG if is_header else TEXT,
+                                font=ctk.CTkFont(size=13, weight="bold" if is_header else "normal"),
+                            )
+                            cell_lbl.pack(fill="both", expand=True, padx=10, pady=7)
+
     def add_message(role, content, return_label=False):
         """Draw one bubble. role is 'user' or 'assistant'."""
         is_user = role == "user"
-        formatted_content = content if is_user else _format_markdown_content(str(content))
         bubble = ctk.CTkFrame(
             chat_area, corner_radius=16,
             fg_color=ACCENT if is_user else SURFACE,
@@ -207,15 +280,22 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
                     sticky="e" if is_user else "w",
                     padx=(80, 0) if is_user else (0, 80), pady=6)
         next_row[0] += 1
-        lbl = ctk.CTkLabel(
-            bubble, text=formatted_content, wraplength=_current_wraplength(), justify="left", anchor="w",
-            text_color="#ffffff" if is_user else TEXT,
-            font=ctk.CTkFont(size=14),
-        )
-        lbl.pack(padx=16, pady=12)
-        bubble_labels.append(lbl)
+
+        if return_label:
+            # Temporary plain label used only while tokens are actively streaming
+            lbl = ctk.CTkLabel(
+                bubble, text=content, wraplength=_current_wraplength(),
+                justify="left", anchor="w", text_color=TEXT,
+                font=ctk.CTkFont(size=14),
+            )
+            lbl.pack(padx=16, pady=12)
+            bubble_labels.append(lbl)
+            _scroll_to_bottom()
+            return bubble, lbl
+
+        _render_bubble_body(bubble, str(content), is_user=is_user)
         _scroll_to_bottom()
-        return (bubble, lbl) if return_label else bubble
+        return bubble
 
     def _thread_messages():
         return DATABASE_AGENT.get_state(session_config).values.get("messages", [])
@@ -286,20 +366,18 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
             stream_label.configure(text=status_text)
 
         def finish(error_msg: str | None = None):
-            if stream_label.winfo_exists():
+            if stream_bubble.winfo_exists():
                 if error_msg:
-                    stream_label.configure(text=error_msg)
+                    _render_bubble_body(stream_bubble, error_msg, is_user=False)
                 else:
                     final_raw = "".join(streamed_chunks).strip()
                     if not final_raw:
-                        # Fallback to thread state if chunks were consolidated
                         for m in reversed(_thread_messages()):
                             shown = _visible(m)
                             if shown and shown[0] == "assistant":
                                 final_raw = shown[1]
                                 break
-                    formatted = _format_markdown_content(final_raw) if final_raw else "(no reply)"
-                    stream_label.configure(text=formatted)
+                    _render_bubble_body(stream_bubble, final_raw or "(no reply)", is_user=False)
             _scroll_to_bottom()
             busy[0] = False
             send_btn.configure(state="normal")
