@@ -1,7 +1,10 @@
 import json
 import os
 import re
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
+
+from dotenv import load_dotenv
+load_dotenv()  # reads GOOGLE_API_KEY from .env
 
 import pandas as pd
 from sqlalchemy import inspect, text
@@ -12,8 +15,8 @@ from langchain.agents.middleware import before_agent
 from langgraph.checkpoint.memory import InMemorySaver
 
 
-# Valid Groq model fallbacks
-models = ['gemini-3.5-flash', 'gemini-2.5-flash']
+# Valid Gemini model fallbacks
+models = ["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-2.5-flash"]
 
 checkpointer = InMemorySaver()
 CONFIG = {"configurable": {"thread_id": "test_thread"}}
@@ -27,7 +30,6 @@ Rules:
 4. Never invent table or column names. If a requested table or column does not exist, inspect the schema and explain what is available.
 5. Never execute destructive or data-modifying SQL (`DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, `TRUNCATE`).
 """
-# 6. Never return any SQL code unless asked to.
 
 
 _ACTIVE_DB: dict[str, Any] = {
@@ -237,11 +239,11 @@ def check_schema(state: SQLAgentState, runtime=None) -> dict[str, Any] | None:
 
 
 def _build_llm(model_name: str, temperature: float) -> ChatGoogleGenerativeAI:
-    return ChatGoogleGenerativeAI(model=model_name, temperature=temperature)
-
-
-# def create_py_objects():
-
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        temperature=temperature,
+        streaming=True,
+    )
 
 
 small_llm = None
@@ -268,73 +270,86 @@ for _idx, _model in enumerate(models):
 
 if DATABASE_AGENT is None:
     raise RuntimeError(
-        "Failed to initialize DATABASE_AGENT (check GROQ_API_KEY in .env). Errors: "
+        "Failed to initialize DATABASE_AGENT (check GOOGLE_API_KEY in .env). Errors: "
         + "; ".join(_init_errors)
     )
 
 
-# def call_agent(prompt: str, config: dict | None = None) -> str:
-#     """Invoke the SQL agent synchronously and return the latest assistant message text."""
-#     run_config = config or CONFIG
-#     result = DATABASE_AGENT.stream(
-#         {
-#             "messages": [{"role": "user", "content": prompt}],
-#             "schema_metadata": _ACTIVE_DB["schema_metadata"],
-#             "db_name": _ACTIVE_DB["db_name"],
-#         },
-#         config=run_config,
-#     )
-#     print(result)
-#     messages = result.get("messages", [])
-#     for msg in reversed(messages):
-#         if getattr(msg, "type", None) == "ai" and msg.content:
-#             if isinstance(msg.content, str):
-#                 return msg.content
-#             if isinstance(msg.content, list):
-#                 parts = []
-#                 for block in msg.content:
-#                     if isinstance(block, dict):
-#                         parts.append(block.get("text", ""))
-#                     else:
-#                         parts.append(str(block))
-#                 joined = "".join(parts).strip()
-#                 if joined:
-#                     return joined
-                    
-#     return ""
+def extract_chunk_text(chunk) -> str:
+    """Extract only visible assistant text from an AIMessage or AIMessageChunk."""
+    msg_type = getattr(chunk, "type", None)
+    if msg_type not in ("ai", "AIMessageChunk"):
+        return ""
 
-import sys
+    content = getattr(chunk, "content", None)
+    if not content:
+        return ""
 
-def call_agent(prompt: str, config: dict | None = None):
-    """Invoke the SQL agent and stream the assistant's response in real-time."""
+    if isinstance(content, str):
+        return content
+
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+
+    return ""
+
+
+def stream_agent(
+    prompt_or_messages: str | list[dict[str, Any]],
+    config: dict | None = None,
+    schema_metadata: dict | None = None,
+    db_name: str | None = None,
+) -> Iterator[tuple[str, str]]:
+    """
+    Yield `(event_type, payload)` tuples in real time:
+      - `("status", "Running SQL query…")` when a tool executes
+      - `("text", "<token>")` for incremental assistant text chunks
+    """
     run_config = config or CONFIG
-    
-    # 1. Use .stream() instead of .invoke()
+    messages = (
+        [{"role": "user", "content": prompt_or_messages}]
+        if isinstance(prompt_or_messages, str)
+        else prompt_or_messages
+    )
+
     stream_events = DATABASE_AGENT.stream(
         {
-            "messages": [{"role": "user", "content": prompt}],
-            "schema_metadata": _ACTIVE_DB["schema_metadata"],
-            "db_name": _ACTIVE_DB["db_name"],
+            "messages": messages,
+            "schema_metadata": schema_metadata if schema_metadata is not None else _ACTIVE_DB["schema_metadata"],
+            "db_name": db_name if db_name is not None else _ACTIVE_DB["db_name"],
         },
         config=run_config,
-        stream_mode="messages"  # Ensures we get message content chunks
+        stream_mode="messages",
     )
-    
-    # 2. Iterate through the stream chunks as they arrive
-    for chunk, metadata in stream_events:
-        # Check if the chunk is coming from the AI model
-        if getattr(chunk, "type", None) == "ai":
-            
-            # If the chunk contains text content, print it immediately
-            if chunk.content:
-                # If it's a standard string chunk
-                if isinstance(chunk.content, str):
-                    print(chunk.content, end="", flush=True)
-                    
-                # If Gemini wraps the streaming chunk inside a list
-                elif isinstance(chunk.content, list):
-                    for block in chunk.content:
-                        text = block.get("text", "") if isinstance(block, dict) else str(block)
-                        print(text, end="", flush=True)
-                        
-    print()  # Print a final newline when the stream finishes
+
+    for chunk, _metadata in stream_events:
+        tool_chunks = getattr(chunk, "tool_call_chunks", None)
+        if tool_chunks:
+            tool_name = next((tc.get("name") for tc in tool_chunks if tc.get("name")), None)
+            if tool_name == "execute_sql_query":
+                yield ("status", "Running SQL query…")
+            elif tool_name == "get_database_schema":
+                yield ("status", "Inspecting database schema…")
+            elif tool_name == "export_tables_to_csv":
+                yield ("status", "Exporting tables to CSV…")
+
+        text_piece = extract_chunk_text(chunk)
+        if text_piece:
+            yield ("text", text_piece)
+
+
+def call_agent(prompt: str, config: dict | None = None) -> str:
+    """Invoke the SQL agent, stream the assistant's response to stdout in real time, and return the full reply."""
+    collected: list[str] = []
+    for event_type, payload in stream_agent(prompt, config=config):
+        if event_type == "text":
+            print(payload, end="", flush=True)
+            collected.append(payload)
+    print()
+    return "".join(collected).strip()

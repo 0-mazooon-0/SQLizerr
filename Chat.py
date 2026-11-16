@@ -11,6 +11,7 @@ from Local_DB import get_engine as get_local_engine
 from Agent import (
     get_schema_metadata,
     set_active_database,
+    stream_agent,
     DATABASE_AGENT,
 )
 
@@ -59,23 +60,19 @@ def _format_markdown_content(raw: str) -> str:
     # 1. Replace HTML <br> tags with newlines
     cleaned = re.sub(r"<br\s*/?>", "\n", raw, flags=re.IGNORECASE)
 
-    # 2. Check if text contains markdown tables (| Col | Col |)
+    # 2. Format markdown tables into clean rows
     lines = cleaned.split("\n")
     formatted_lines = []
     in_table = False
-    table_headers = []
 
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("|") and stripped.endswith("|"):
-            # Table row
             parts = [p.strip() for p in stripped.split("|")[1:-1]]
-            # Skip separator row like |---|---|
             if all(re.match(r"^:?-+:?$", p) for p in parts if p):
                 continue
             if not in_table:
                 in_table = True
-                table_headers = parts
                 formatted_lines.append("  • " + " | ".join(parts))
                 formatted_lines.append("-" * 40)
             else:
@@ -89,8 +86,8 @@ def _format_markdown_content(raw: str) -> str:
     text_body = "\n".join(formatted_lines)
 
     # 3. Clean up bold and italic markdown markers for plain text display
-    text_body = re.sub(r"\*\*(.*?)\*\*", r"\1", text_body)  # **bold** -> bold
-    text_body = re.sub(r"\*(.*?)\*", r"\1", text_body)        # *italic* -> italic
+    text_body = re.sub(r"\*\*(.*?)\*\*", r"\1", text_body)
+    text_body = re.sub(r"\*(.*?)\*", r"\1", text_body)
     text_body = re.sub(r"__(.*?)__", r"\1", text_body)
     text_body = re.sub(r"_(.*?)_", r"\1", text_body)
 
@@ -197,8 +194,8 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
         except Exception:
             pass
 
-    def add_message(role, content):
-        """Draw one bubble. role is 'user' or 'assistant'. Returns the bubble frame."""
+    def add_message(role, content, return_label=False):
+        """Draw one bubble. role is 'user' or 'assistant'."""
         is_user = role == "user"
         formatted_content = content if is_user else _format_markdown_content(str(content))
         bubble = ctk.CTkFrame(
@@ -218,7 +215,7 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
         lbl.pack(padx=16, pady=12)
         bubble_labels.append(lbl)
         _scroll_to_bottom()
-        return bubble
+        return (bubble, lbl) if return_label else bubble
 
     def _thread_messages():
         return DATABASE_AGENT.get_state(session_config).values.get("messages", [])
@@ -269,17 +266,47 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
         _resize_textbox()
         msg_box.focus_set()
 
-        # Show the user's message right away + a placeholder for the reply
+        # Show the user's message right away + a live streaming bubble for the reply
         add_message("user", user_text)
-        thinking = add_message("assistant", "Thinking…")
+        stream_bubble, stream_label = add_message("assistant", "Thinking…", return_label=True)
+        streamed_chunks: list[str] = []
         busy[0] = True
         send_btn.configure(state="disabled")
 
-        # The agent call blocks, so it runs in a background thread
+        def update_stream_ui(piece: str):
+            if not stream_label.winfo_exists():
+                return
+            streamed_chunks.append(piece)
+            stream_label.configure(text="".join(streamed_chunks))
+            _scroll_to_bottom()
+
+        def update_status_ui(status_text: str):
+            if not stream_label.winfo_exists() or streamed_chunks:
+                return
+            stream_label.configure(text=status_text)
+
+        def finish(error_msg: str | None = None):
+            if stream_label.winfo_exists():
+                if error_msg:
+                    stream_label.configure(text=error_msg)
+                else:
+                    final_raw = "".join(streamed_chunks).strip()
+                    if not final_raw:
+                        # Fallback to thread state if chunks were consolidated
+                        for m in reversed(_thread_messages()):
+                            shown = _visible(m)
+                            if shown and shown[0] == "assistant":
+                                final_raw = shown[1]
+                                break
+                    formatted = _format_markdown_content(final_raw) if final_raw else "(no reply)"
+                    stream_label.configure(text=formatted)
+            _scroll_to_bottom()
+            busy[0] = False
+            send_btn.configure(state="normal")
+
+        # The agent stream blocks on network/DB I/O, so it runs in a background thread
         def work():
-            replies = []
             try:
-                before = len(_thread_messages())
                 input_messages = []
                 if not schema_injected[0] and METADATA_SCHEMA:
                     schema_json = json.dumps(METADATA_SCHEMA, default=str)
@@ -293,30 +320,24 @@ def open_chat_window(parent, host_type, db_name=None, on_back=None):
 
                 input_messages.append({"role": "user", "content": user_text})
 
-                DATABASE_AGENT.invoke(
-                    {
-                        "messages": input_messages,
-                        "schema_metadata": METADATA_SCHEMA,
-                        "db_name": display_db,
-                    },
+                for event_type, payload in stream_agent(
+                    input_messages,
                     config=session_config,
-                )
-                for m in _thread_messages()[before:]:
-                    shown = _visible(m)
-                    if shown and shown[0] == "assistant":
-                        replies.append(shown[1])
-            except Exception as err:
-                replies = [f"Error: {err}"]
-            # Tkinter widgets must only be touched from the main thread
-            if win.winfo_exists():
-                win.after(0, lambda: finish(replies))
+                    schema_metadata=METADATA_SCHEMA,
+                    db_name=display_db,
+                ):
+                    if not win.winfo_exists():
+                        return
+                    if event_type == "status":
+                        win.after(0, lambda s=payload: update_status_ui(s))
+                    elif event_type == "text":
+                        win.after(0, lambda t=payload: update_stream_ui(t))
 
-        def finish(replies):
-            thinking.destroy()
-            for reply in replies or ["(no reply)"]:
-                add_message("assistant", reply)
-            busy[0] = False
-            send_btn.configure(state="normal")
+                if win.winfo_exists():
+                    win.after(0, lambda: finish(None))
+            except Exception as err:
+                if win.winfo_exists():
+                    win.after(0, lambda e=err: finish(f"Error: {e}"))
 
         threading.Thread(target=work, daemon=True).start()
 
