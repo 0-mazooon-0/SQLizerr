@@ -1,5 +1,6 @@
 .env
 project.rar
+SQL_Agent.rar
 Agent_Groq.py
 .vscode
 __pycache__
