@@ -5,7 +5,7 @@ A SQL agentic system that takes natural language instructions and converts them 
 <br>It can deal with all type of SQL languages types including : 
 
 <hr>
-!!! **Now [17/11/26]. It only supports DDL and normal queries (1, 3) onlyy** !!!
+!!! **Now [17/11/26]. It only supports DDL (normal queries) (1) onlyy** !!!
 <hr>
 
 1. Data Definition Language (DDL) :
