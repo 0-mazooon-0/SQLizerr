@@ -15,3 +15,5 @@ Used exclusively for fetching and retrieving data from the database. While often
 
 4. Data Control Language (DCL)
 Used to manage permissions and security for the database. It controls which users or roles are allowed to see or modify the data.
+
+# ** Now it only supports DDL and normal queries ** ##
